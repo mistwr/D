@@ -89,8 +89,14 @@ export async function GET(req: NextRequest) {
   } else if (isAdminVIP && allowedParceiroIds.length === 0) {
     return NextResponse.json({ vendas: [] })
   }
-  const { data: vendas, error: vendasError } = await query
-  if (vendasError) return NextResponse.json({ error: vendasError.message }, { status: 500 })
+  // O Supabase devolve no máximo 1000 linhas por pedido: lê por páginas para não perder vendas
+  const vendas: any[] = []
+  for (let from = 0; ; from += 1000) {
+    const { data: page, error: vendasError } = await query.range(from, from + 999)
+    if (vendasError) return NextResponse.json({ error: vendasError.message }, { status: 500 })
+    vendas.push(...(page ?? []))
+    if (!page || page.length < 1000 || from > 50000) break
+  }
 
   let profileMap: Record<string, string> = {}
   if (isAdmin && vendas && vendas.length > 0) {
