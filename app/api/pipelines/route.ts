@@ -31,12 +31,15 @@ export async function POST(req: NextRequest) {
 
   const body = await req.json()
   const { estados, ...pipeline } = body
+  if (!pipeline.segmento && pipeline.nome) {
+    pipeline.segmento = String(pipeline.nome).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'campanha'
+  }
   
   const { data: newPipeline, error } = await service.from('pipelines').insert(pipeline).select().single()
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   
   if (estados && estados.length > 0) {
-    const estadosWithPipeline = estados.map((e: any, i: number) => ({ ...e, pipeline_id: newPipeline.id, ordem: i }))
+    const estadosWithPipeline = estados.map((e: any, i: number) => ({ nome: e.nome, cor: e.cor, is_final: !!e.is_final, pipeline_id: newPipeline.id, ordem: i }))
     await service.from('pipeline_estados').insert(estadosWithPipeline)
   }
   
@@ -53,18 +56,22 @@ export async function PUT(req: NextRequest) {
   if (!isAdmin) return NextResponse.json({ error: 'Apenas admin' }, { status: 403 })
 
   const body = await req.json()
-  const { id, estados, ...rest } = body
+  const { id, estados, pipeline_estados: _ignorar, ...rest } = body
   
   const { data, error } = await service.from('pipelines').update(rest).eq('id', id).select().single()
   if (error) return NextResponse.json({ error: error.message }, { status: 500 })
   
   if (estados) {
-    await service.from('pipeline_estados').delete().eq('pipeline_id', id)
-    if (estados.length > 0) {
-      const estadosWithPipeline = estados.map((e: any, i: number) => ({ 
-        nome: e.nome, cor: e.cor, is_final: e.is_final, pipeline_id: id, ordem: i 
-      }))
-      await service.from('pipeline_estados').insert(estadosWithPipeline)
+    // Mantém os ids dos estados que ficam (as leads continuam no sítio); só apaga os que o admin tirou
+    const { data: atuais } = await service.from('pipeline_estados').select('id').eq('pipeline_id', id)
+    const ficam = new Set(estados.filter((e: any) => e.id).map((e: any) => e.id))
+    const sair = (atuais ?? []).map((e: any) => e.id).filter((eid: string) => !ficam.has(eid))
+    if (sair.length) await service.from('pipeline_estados').delete().in('id', sair)
+    for (let i = 0; i < estados.length; i++) {
+      const e = estados[i]
+      const row = { nome: e.nome, cor: e.cor, is_final: !!e.is_final, pipeline_id: id, ordem: i }
+      if (e.id) await service.from('pipeline_estados').update(row).eq('id', e.id)
+      else await service.from('pipeline_estados').insert(row)
     }
   }
   

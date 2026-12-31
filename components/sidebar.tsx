@@ -83,7 +83,7 @@ export function Sidebar({ user, userRole, isSuperAdmin = false, podeGerir = fals
     { href: '/admin/passwords', label: 'Passwords', icon: KeyRound },
     // Enterprise
     { href: '/admin/leads', label: 'Leads (Pipelines)', icon: Target },
-    { href: '/admin/pipelines', label: 'Pipelines', icon: GitBranch },
+    { href: '/admin/pipelines', label: 'Campanhas e Pipelines', icon: GitBranch },
     { href: '/admin/permissoes', label: 'Permissoes', icon: Shield },
     { href: '/admin/unidades', label: 'Unidades/Franquias', icon: Building2 },
   ]
