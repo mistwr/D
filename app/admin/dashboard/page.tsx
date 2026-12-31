@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useState, useMemo } from 'react'
+import { useEffect, useState, useMemo, useCallback, useRef } from 'react'
+import { createClient } from '@/lib/supabase/client'
 import { readJSON, loadWithState } from '@/lib/utils/request'
 import { useAuth } from '@/hooks/use-auth'
 import { Navbar } from '@/components/navbar'
@@ -52,6 +53,12 @@ export default function AdminDashboardPage() {
   const [loadVersion,setLoadVersion]=useState(0)
   const [dataLoading, setDataLoading] = useState(true)
   const [alertaCounts, setAlertaCounts] = useState<Record<string, number>>({})
+  // Atualização em tempo real
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const [clock, setClock] = useState(() => Date.now())
+  const [novasIds, setNovasIds] = useState<Set<string>>(new Set())
+  const knownIds = useRef<Set<string> | null>(null)
 
   // Filtros
   const [search, setSearch] = useState('')
@@ -67,7 +74,7 @@ export default function AdminDashboardPage() {
     let active=true
     setDataLoading(true);setLoadError('')
     void loadWithState(()=>authFetch('/api/vendas?summary=1').then(readJSON),{
-      success:d=>{if(active)setVendas(d.vendas||[])},
+      success:d=>{if(active){const list:Venda[]=d.vendas||[];knownIds.current=new Set(list.map(v=>v.id));setVendas(list);setLastUpdated(new Date())}},
       failure:message=>{if(active)setLoadError(message)},
       finished:()=>{if(active)setDataLoading(false)},
     })
@@ -76,9 +83,62 @@ export default function AdminDashboardPage() {
     return ()=>{active=false}
   }, [user,authFetch,loadVersion])
 
+  // Recarrega em silêncio (sem ecrã de carregamento) e marca as vendas novas
+  const refreshSilently = useCallback(async () => {
+    if (!user) return
+    setRefreshing(true)
+    try {
+      const d = await authFetch('/api/vendas?summary=1').then(readJSON)
+      const list: Venda[] = d.vendas || []
+      const prev = knownIds.current
+      if (prev) {
+        const fresh = list.filter(v => !prev.has(v.id)).map(v => v.id)
+        if (fresh.length) {
+          setNovasIds(old => new Set([...old, ...fresh]))
+          setTimeout(() => setNovasIds(old => { const n = new Set(old); fresh.forEach(id => n.delete(id)); return n }), 60000)
+        }
+      }
+      knownIds.current = new Set(list.map(v => v.id))
+      setVendas(list)
+      setLastUpdated(new Date())
+      void authFetch('/api/alertas').then(readJSON).then(a => setAlertaCounts(a.counts || {})).catch(() => {})
+    } catch { /* tenta outra vez no próximo ciclo */ }
+    finally { setRefreshing(false) }
+  }, [user, authFetch])
+
+  // Tempo real: aviso do Supabase quando entra/muda uma venda + verificação a cada 20 s + ao voltar à página
+  useEffect(() => {
+    if (!user) return
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const soon = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => { void refreshSilently() }, 800) }
+    let channel: ReturnType<ReturnType<typeof createClient>['channel']> | null = null
+    let supabase: ReturnType<typeof createClient> | null = null
+    try {
+      supabase = createClient()
+      channel = supabase.channel('admin-dashboard-vendas').on('postgres_changes', { event: '*', schema: 'public', table: 'vendas' }, soon).subscribe()
+    } catch { /* sem tempo real: fica a verificação periódica */ }
+    const poll = setInterval(() => { if (document.visibilityState === 'visible') void refreshSilently() }, 20000)
+    const onVisible = () => { if (document.visibilityState === 'visible') void refreshSilently() }
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('focus', onVisible)
+    return () => {
+      clearInterval(poll)
+      if (timer) clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('focus', onVisible)
+      if (supabase && channel) void supabase.removeChannel(channel)
+    }
+  }, [user, refreshSilently])
+
+  // Relógio: mantém "hoje", "semana" e "mês" certos mesmo com a página aberta horas (e depois da meia-noite)
+  useEffect(() => {
+    const t = setInterval(() => setClock(Date.now()), 30000)
+    return () => clearInterval(t)
+  }, [])
+
   // Calcular o período usando a hora local e semanas de segunda-feira a domingo
   const periodoFilter = useMemo(() => {
-    const { now, today, week, month, year } = getPeriodStarts(new Date())
+    const { now, today, week, month, year } = getPeriodStarts(new Date(clock + 60000))
     
     return (date: string) => {
       const d = new Date(date)
@@ -91,7 +151,7 @@ export default function AdminDashboardPage() {
         default: return true
       }
     }
-  }, [filterPeriodo])
+  }, [filterPeriodo, clock])
 
   // Parceiros e operadoras únicos
   const parceirosUnicos = [...new Set(vendas.map(v => v.parceiro_name).filter(Boolean))].sort()
@@ -133,7 +193,7 @@ export default function AdminDashboardPage() {
 
   // Resultados por operadora: hoje, semana atual (segunda a domingo) e mês atual
   const operatorResults = useMemo(() => {
-    const { now, today, week, month } = getPeriodStarts(new Date())
+    const { now, today, week, month } = getPeriodStarts(new Date(clock + 60000))
     const byOperator: Record<string, OperatorSummary> = {}
     const totals = {
       today: { count: 0, amount: 0 },
@@ -171,7 +231,26 @@ export default function AdminDashboardPage() {
       a.operator.localeCompare(b.operator, 'pt-PT')
     )
     return { rows, totals }
-  }, [vendas])
+  }, [vendas, clock])
+
+  // Dashboard diário: vendas de hoje por comercial e as últimas que entraram
+  const hoje = useMemo(() => {
+    const { today } = getPeriodStarts(new Date(clock))
+    const list = vendas.filter(v => { const d = new Date(v.created_at); return !Number.isNaN(d.getTime()) && d >= today })
+      .sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at))
+    const porComercial: Record<string, { nome: string; count: number; amount: number; telecom: number; energia: number }> = {}
+    for (const v of list) {
+      const nome = v.parceiro_name || 'Desconhecido'
+      const r = porComercial[nome] ??= { nome, count: 0, amount: 0, telecom: 0, energia: 0 }
+      r.count += 1
+      r.amount += Number(v.amount) || 0
+      if (v.service_type === 'telecom') r.telecom += 1
+      if (v.service_type === 'energia') r.energia += 1
+    }
+    const ranking = Object.values(porComercial).sort((a, b) => b.count - a.count || b.amount - a.amount)
+    const amount = list.reduce((s, v) => s + (Number(v.amount) || 0), 0)
+    return { list, ranking, amount }
+  }, [vendas, clock])
 
   // Export CSV
   function exportCSV() {
@@ -227,6 +306,78 @@ export default function AdminDashboardPage() {
                 </button>
               </div>
             </div>
+
+            {/* Hoje ao vivo */}
+            <section className="rounded-2xl p-4 md:p-5 mb-6 shadow-sm" style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', border: '1px solid #1e293b' }}>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Vendas de hoje</h2>
+                  <p className="text-xs" style={{ color: '#94a3b8' }}>
+                    {new Date(clock).toLocaleDateString('pt-PT', { weekday: 'long', day: 'numeric', month: 'long' })}
+                  </p>
+                </div>
+                <button onClick={() => void refreshSilently()} className="flex items-center gap-2 rounded-full px-3 py-1 text-xs font-medium" style={{ background: 'rgba(34,197,94,0.15)', color: '#4ade80' }} title="Atualizar agora">
+                  <span className="relative flex h-2 w-2">
+                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-75" style={{ background: '#22c55e' }} />
+                    <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: '#22c55e' }} />
+                  </span>
+                  {refreshing ? 'A atualizar…' : `Ao vivo · ${lastUpdated ? lastUpdated.toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—'}`}
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-3 mb-4">
+                <div className="rounded-xl p-3" style={{ background: 'rgba(255,255,255,0.06)' }}>
+                  <p className="text-2xl md:text-3xl font-bold text-white">{hoje.list.length}</p>
+                  <p className="text-xs" style={{ color: '#94a3b8' }}>vendas</p>
+                </div>
+                <div className="rounded-xl p-3" style={{ background: 'rgba(255,255,255,0.06)' }}>
+                  <p className="text-2xl md:text-3xl font-bold text-white">{hoje.ranking.length}</p>
+                  <p className="text-xs" style={{ color: '#94a3b8' }}>comerciais a vender</p>
+                </div>
+                <div className="rounded-xl p-3" style={{ background: 'rgba(255,255,255,0.06)' }}>
+                  <p className="text-lg md:text-2xl font-bold text-white truncate">{formatEuro(hoje.amount)}</p>
+                  <p className="text-xs" style={{ color: '#94a3b8' }}>valor</p>
+                </div>
+              </div>
+              {hoje.list.length === 0 ? (
+                <p className="py-4 text-center text-sm" style={{ color: '#94a3b8' }}>Ainda não entrou nenhuma venda hoje. Aparecem aqui sozinhas assim que forem registadas.</p>
+              ) : (
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: '#94a3b8' }}>Ranking do dia</p>
+                    <ol className="space-y-1.5">
+                      {hoje.ranking.slice(0, 10).map((r, i) => (
+                        <li key={r.nome} className="flex items-center gap-3 rounded-lg px-3 py-2" style={{ background: 'rgba(255,255,255,0.05)' }}>
+                          <span className="w-5 text-center text-sm font-bold" style={{ color: i === 0 ? '#facc15' : i === 1 ? '#cbd5e1' : i === 2 ? '#f59e0b' : '#64748b' }}>{i + 1}</span>
+                          <span className="flex-1 truncate text-sm text-white">{r.nome}</span>
+                          <span className="text-xs" style={{ color: '#94a3b8' }}>
+                            {r.telecom > 0 && `${r.telecom} tel`}{r.telecom > 0 && r.energia > 0 && ' · '}{r.energia > 0 && `${r.energia} ener`}
+                          </span>
+                          <span className="text-sm font-bold text-white">{r.count}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                  <div>
+                    <p className="text-xs font-semibold uppercase tracking-wider mb-2" style={{ color: '#94a3b8' }}>Últimas a entrar</p>
+                    <ul className="space-y-1.5">
+                      {hoje.list.slice(0, 8).map(v => (
+                        <li key={v.id} className="flex items-center gap-3 rounded-lg px-3 py-2 transition-colors"
+                          style={{ background: novasIds.has(v.id) ? 'rgba(34,197,94,0.18)' : 'rgba(255,255,255,0.05)' }}>
+                          <span className="text-xs tabular-nums" style={{ color: '#94a3b8' }}>
+                            {new Date(v.created_at).toLocaleTimeString('pt-PT', { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                          <span className="flex-1 min-w-0">
+                            <span className="block truncate text-sm text-white">{v.parceiro_name || 'Desconhecido'}</span>
+                            <span className="block truncate text-xs" style={{ color: '#94a3b8' }}>{[v.operator, v.service_type].filter(Boolean).join(' · ') || '—'}</span>
+                          </span>
+                          {novasIds.has(v.id) && <span className="rounded-full px-2 py-0.5 text-[10px] font-bold" style={{ background: '#22c55e', color: '#052e16' }}>NOVA</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              )}
+            </section>
 
             {/* Período */}
             <div className="flex gap-2 mb-6 overflow-x-auto pb-2">
