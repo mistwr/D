@@ -3,6 +3,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { useAuth } from '@/hooks/use-auth'
 import Image from 'next/image'
+import Link from 'next/link'
 import { Navbar } from '@/components/navbar'
 import { Sidebar } from '@/components/sidebar'
 import {
@@ -286,6 +287,17 @@ export default function CampanhasPage() {
                 </button>
               </div>
             </div>
+
+            {/* Atalho: campanhas com funil e campos à medida */}
+            <Link href="/admin/pipelines" className="flex items-center gap-3 rounded-xl p-4 mb-6 shadow-sm"
+              style={{ background: 'linear-gradient(135deg, #8b5cf6 0%, #6d28d9 100%)' }}>
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-xl" style={{ background: 'rgba(255,255,255,0.18)' }}>🏠</span>
+              <span className="flex-1 min-w-0">
+                <span className="block font-semibold text-white">Criar campanha com funil próprio</span>
+                <span className="block text-sm" style={{ color: 'rgba(255,255,255,0.85)' }}>Imobiliário, automóveis ou qualquer negócio: tu defines as etapas e os campos da ficha</span>
+              </span>
+              <span className="text-white text-xl">›</span>
+            </Link>
 
             {/* Formulário criar campanha */}
             {showForm && (
